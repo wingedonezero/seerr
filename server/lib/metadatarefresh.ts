@@ -193,7 +193,7 @@ class MetadataRefresh {
   ): Promise<void> {
     const episodeRepository = getRepository(MetadataEpisode);
     const stored = await episodeRepository.find({
-      where: { metadata: { id: row.id } },
+      where: { metadata: { id: row.id }, orderType: 'aired' },
       relations: { metadata: false },
     });
     const storedPerSeason = new Map<number, number>();
@@ -222,6 +222,7 @@ class MetadataRefresh {
         await episodeRepository.manager.transaction(async (em) => {
           await em.delete(MetadataEpisode, {
             metadata: { id: row.id },
+            orderType: 'aired',
             seasonNumber: season.seasonNumber,
           });
           for (const ep of data.episodes ?? []) {
@@ -266,20 +267,80 @@ class MetadataRefresh {
         await tvdb.getEpisodesBySeasonType(row.tvdbId as number, 'dvd'),
         await tvdb.getEpisodesBySeasonType(row.tvdbId as number, 'absolute'),
       ];
+      const airedIds = new Set(
+        (
+          await episodeRepository.find({
+            where: { metadata: { id: row.id }, orderType: 'aired' },
+            select: ['providerEpisodeId'],
+          })
+        )
+          .map((e) => e.providerEpisodeId)
+          .filter((id): id is number => id != null)
+      );
       await episodeRepository.manager.transaction(async (em) => {
+        // Entities shared with the aired list get their alternate numbers on
+        // the aired row; entities that exist ONLY in this ordering (combined
+        // cuts etc.) are stored as ordering-native rows — TVDB models those
+        // as their own records and dropping them loses real episodes.
+        await em.delete(MetadataEpisode, {
+          metadata: { id: row.id },
+          orderType: 'dvd',
+        });
+        await em.delete(MetadataEpisode, {
+          metadata: { id: row.id },
+          orderType: 'absolute',
+        });
         for (const ep of dvd) {
-          await em.update(
-            MetadataEpisode,
-            { metadata: { id: row.id }, providerEpisodeId: ep.id },
-            { dvdSeasonNumber: ep.seasonNumber, dvdEpisodeNumber: ep.number }
-          );
+          if (airedIds.has(ep.id)) {
+            await em.update(
+              MetadataEpisode,
+              {
+                metadata: { id: row.id },
+                orderType: 'aired',
+                providerEpisodeId: ep.id,
+              },
+              { dvdSeasonNumber: ep.seasonNumber, dvdEpisodeNumber: ep.number }
+            );
+          } else {
+            await em.save(
+              new MetadataEpisode({
+                metadata: row,
+                orderType: 'dvd',
+                seasonNumber: ep.seasonNumber,
+                episodeNumber: ep.number,
+                title: ep.name ?? '',
+                airDate: ep.aired ?? null,
+                runtime: ep.runtime ?? null,
+                providerEpisodeId: ep.id,
+              })
+            );
+          }
         }
         for (const ep of absolute) {
-          await em.update(
-            MetadataEpisode,
-            { metadata: { id: row.id }, providerEpisodeId: ep.id },
-            { absoluteNumber: ep.number }
-          );
+          if (airedIds.has(ep.id)) {
+            await em.update(
+              MetadataEpisode,
+              {
+                metadata: { id: row.id },
+                orderType: 'aired',
+                providerEpisodeId: ep.id,
+              },
+              { absoluteNumber: ep.number }
+            );
+          } else {
+            await em.save(
+              new MetadataEpisode({
+                metadata: row,
+                orderType: 'absolute',
+                seasonNumber: 1,
+                episodeNumber: ep.number,
+                title: ep.name ?? '',
+                airDate: ep.aired ?? null,
+                runtime: ep.runtime ?? null,
+                providerEpisodeId: ep.id,
+              })
+            );
+          }
         }
       });
       if (dvd.length || absolute.length) {

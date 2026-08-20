@@ -207,6 +207,24 @@ gridRoutes.get('/episodes/:mediaType/:tmdbId', async (req, res, next) => {
     // keep their own aired rows in the ordered season view
     const airedMapped = new Map<number, { mapped: number; total: number }>();
     for (const ep of episodes) {
+      // ordering-native rows (entities existing only in one ordering, e.g.
+      // combined premieres) display in their own ordering's view directly
+      if (ep.orderType && ep.orderType !== 'aired') {
+        if (ep.orderType === effective) {
+          const list = bySeason.get(ep.seasonNumber) ?? [];
+          list.push({
+            episodeNumber: ep.episodeNumber,
+            title: ep.title,
+            airDate: ep.airDate ?? null,
+            overview: ep.overview,
+            available: availableSet.has(
+              `${ep.seasonNumber}:${ep.episodeNumber}`
+            ),
+          });
+          bySeason.set(ep.seasonNumber, list);
+        }
+        continue;
+      }
       let s: number | null = null;
       let e: number | null = null;
       if (effective === 'dvd') {

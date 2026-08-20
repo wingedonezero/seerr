@@ -7,12 +7,12 @@ import logger from '@server/logger';
  * Episode-order detection — entirely from metadata, never the filesystem
  * (media disks stay asleep; Jellyfin answers from its own database).
  *
- * The scanner hands us the (season, episode, title) tuples Jellyfin reports
- * for a series; we score them against the stored orderings (aired rows, and
- * the DVD/absolute numbers TVDB mapped onto the same rows). Matching titles
- * count double — a title landing on the right number is the strongest
- * signal, and settles split-episode cases like aired two-parters that discs
- * combine. Ties go to aired; an explicit per-series override always wins.
+ * Each ordering is a first-class episode list: aired rows carry alternate
+ * numbers where TVDB maps the same entity, and ordering-native rows hold
+ * entities that exist only in one ordering (combined cuts modeled as their
+ * own records). Detection scores the library's (season, episode, title)
+ * tuples against each complete list; titles landing on the right numbers
+ * count double. Ties go to aired; a manual override always wins.
  */
 
 export interface JellyfinEpisodeTuple {
@@ -28,32 +28,14 @@ export interface OrderAssessment {
   detected: string;
   /** override ?? detected ?? aired */
   effective: 'aired' | 'dvd' | 'absolute';
-  /** expected episode count per season in the effective ordering */
-  expectedBySeason: Map<number, number>;
-  /** exact expected episode numbers per season — enables set-coverage checks */
+  /** the effective ordering's complete expected episode numbers per season */
   expectedNumbersBySeason: Map<number, Set<number>>;
   /**
-   * Translation from effective-order position back to aired positions:
-   * "s:e" (effective) -> aired (season, episode) pairs. One effective episode
-   * can map to several aired ones (a disc combining an aired two-parter) and
-   * across seasons (a miniseries filed as S1E1-E2 maps to aired specials).
-   * Grading aired seasons through this map keeps request fulfillment exact
-   * in every ordering.
+   * Translation from effective-order position back to aired positions for
+   * shared entities: "s:e" -> aired (season, episode) pairs. Used to grade
+   * partially-complete seasons in the aired currency requests live in.
    */
   toAired: Map<string, [number, number][]>;
-  /**
-   * Per aired season: how many episodes exist, how many carry effective-order
-   * numbers, and which effective season most of them live in. TVDB's
-   * alternate-order data is sometimes incomplete for older shows — these
-   * stats let the scanner credit unmapped aired episodes from surplus
-   * library coverage (files at effective positions TVDB never mapped).
-   */
-  airedSeasonStats: Map<
-    number,
-    { total: number; mapped: number; effSeason: number | null }
-  >;
-  /** every effective position TVDB mapped, per effective season */
-  effMappedPositions: Map<number, Set<number>>;
 }
 
 const normalize = (s: string) =>
@@ -87,6 +69,14 @@ export const assessOrder = async (
   const absoluteMap: Keyed = new Map();
   for (const ep of episodes) {
     const title = normalize(ep.title);
+    if (ep.orderType === 'dvd') {
+      dvdMap.set(`${ep.seasonNumber}:${ep.episodeNumber}`, title);
+      continue;
+    }
+    if (ep.orderType === 'absolute') {
+      absoluteMap.set(`1:${ep.episodeNumber}`, title);
+      continue;
+    }
     airedMap.set(`${ep.seasonNumber}:${ep.episodeNumber}`, title);
     if (ep.dvdSeasonNumber != null && ep.dvdEpisodeNumber != null) {
       dvdMap.set(`${ep.dvdSeasonNumber}:${ep.dvdEpisodeNumber}`, title);
@@ -142,32 +132,15 @@ export const assessOrder = async (
       ? 'absolute'
       : 'aired') as OrderAssessment['effective'];
 
+  const orderMap =
+    effective === 'dvd' ? dvdMap : effective === 'absolute' ? absoluteMap : airedMap;
   const expectedNumbersBySeason = new Map<number, Set<number>>();
-  const addExpected = (s: number, e: number) => {
+  for (const key of orderMap.keys()) {
+    const [s, e] = key.split(':').map(Number);
     const set = expectedNumbersBySeason.get(s) ?? new Set<number>();
     set.add(e);
     expectedNumbersBySeason.set(s, set);
-  };
-  if (effective === 'dvd') {
-    for (const ep of episodes) {
-      if (ep.dvdSeasonNumber != null && ep.dvdEpisodeNumber != null) {
-        addExpected(ep.dvdSeasonNumber, ep.dvdEpisodeNumber);
-      }
-    }
-  } else if (effective === 'absolute') {
-    for (const ep of episodes) {
-      if (ep.absoluteNumber != null) {
-        addExpected(1, ep.absoluteNumber);
-      }
-    }
-  } else {
-    for (const ep of episodes) {
-      addExpected(ep.seasonNumber, ep.episodeNumber);
-    }
   }
-  const expectedBySeason = new Map<number, number>(
-    [...expectedNumbersBySeason.entries()].map(([s, set]) => [s, set.size])
-  );
 
   const toAired = new Map<string, [number, number][]>();
   const addMapping = (key: string, s: number, e: number) => {
@@ -176,6 +149,9 @@ export const assessOrder = async (
     toAired.set(key, list);
   };
   for (const ep of episodes) {
+    if (ep.orderType !== 'aired') {
+      continue;
+    }
     if (effective === 'dvd') {
       if (ep.dvdSeasonNumber != null && ep.dvdEpisodeNumber != null) {
         addMapping(
@@ -191,56 +167,5 @@ export const assessOrder = async (
     }
   }
 
-  const airedSeasonStats = new Map<
-    number,
-    { total: number; mapped: number; effSeason: number | null }
-  >();
-  const effMappedPositions = new Map<number, Set<number>>();
-  const effSeasonVotes = new Map<number, Map<number, number>>();
-  for (const ep of episodes) {
-    const stat = airedSeasonStats.get(ep.seasonNumber) ?? {
-      total: 0,
-      mapped: 0,
-      effSeason: null,
-    };
-    stat.total++;
-    let effS: number | null = null;
-    let effE: number | null = null;
-    if (effective === 'dvd') {
-      effS = ep.dvdSeasonNumber ?? null;
-      effE = ep.dvdEpisodeNumber ?? null;
-    } else if (effective === 'absolute') {
-      effS = ep.absoluteNumber != null ? 1 : null;
-      effE = ep.absoluteNumber ?? null;
-    } else {
-      effS = ep.seasonNumber;
-      effE = ep.episodeNumber;
-    }
-    if (effS != null && effE != null) {
-      stat.mapped++;
-      const positions = effMappedPositions.get(effS) ?? new Set<number>();
-      positions.add(effE);
-      effMappedPositions.set(effS, positions);
-      const votes = effSeasonVotes.get(ep.seasonNumber) ?? new Map();
-      votes.set(effS, (votes.get(effS) ?? 0) + 1);
-      effSeasonVotes.set(ep.seasonNumber, votes);
-    }
-    airedSeasonStats.set(ep.seasonNumber, stat);
-  }
-  for (const [aired, stat] of airedSeasonStats) {
-    const votes = effSeasonVotes.get(aired);
-    if (votes) {
-      stat.effSeason = [...votes.entries()].sort((a, b) => b[1] - a[1])[0][0];
-    }
-  }
-
-  return {
-    detected,
-    effective,
-    expectedBySeason,
-    expectedNumbersBySeason,
-    toAired,
-    airedSeasonStats,
-    effMappedPositions,
-  };
+  return { detected, effective, expectedNumbersBySeason, toAired };
 };

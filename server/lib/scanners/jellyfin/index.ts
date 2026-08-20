@@ -498,16 +498,40 @@ class JellyfinScanner
           if (
             assessment &&
             assessment.effective !== 'aired' &&
-            assessment.expectedBySeason.size > 0
+            assessment.expectedNumbersBySeason.size > 0
           ) {
-            // Grade AIRED seasons (the currency requests are made in) by
-            // translating what the library covers back to aired positions
-            // through the ordering map: file spans expand (combined
-            // episodes), one disc episode may credit several aired ones
-            // (combined two-parters), and credits can cross seasons (a
-            // miniseries filed as S1E1-E2 credits the aired specials). This
-            // keeps request fulfillment exact in every ordering — including
-            // absolute, where the whole library sits in Jellyfin's S1.
+            // What the library covers, in its own (effective) numbering,
+            // with combined-file spans expanded.
+            const coveredEff = new Map<number, Set<number>>();
+            for (const t of jellyfinTuples) {
+              const set = coveredEff.get(t.seasonNumber) ?? new Set<number>();
+              const end = t.endEpisodeNumber ?? t.episodeNumber;
+              for (let n = t.episodeNumber; n <= end; n++) {
+                set.add(n);
+              }
+              coveredEff.set(t.seasonNumber, set);
+            }
+
+            // Primary rule — the scan decides which order is valid, and
+            // completeness is judged against THAT ordering's own full list
+            // (aired-shared entities AND ordering-native ones like combined
+            // premieres). A season complete in the library's order marks the
+            // corresponding aired season complete outright.
+            const effComplete = new Set<number>();
+            for (const [effS, expected] of assessment.expectedNumbersBySeason) {
+              const covered = coveredEff.get(effS);
+              if (
+                expected.size > 0 &&
+                covered &&
+                [...expected].every((n) => covered.has(n))
+              ) {
+                effComplete.add(effS);
+              }
+            }
+
+            // Fallback for partial seasons: translate covered shared
+            // entities back to aired positions (one disc episode may credit
+            // several aired ones; credits can cross seasons).
             const airedCovered = new Map<number, Set<number>>();
             for (const t of jellyfinTuples) {
               const end = t.endEpisodeNumber ?? t.episodeNumber;
@@ -521,49 +545,15 @@ class JellyfinScanner
                 }
               }
             }
-            // surplus: library coverage at effective positions TVDB never
-            // mapped — the telltale of incomplete alternate-order data on
-            // older shows. Used to credit unmapped aired episodes, capped
-            // per season so fully-mapped data can never be inflated.
-            const surplus = new Map<number, number>();
-            {
-              const coveredEff = new Map<number, Set<number>>();
-              for (const t of jellyfinTuples) {
-                const set =
-                  coveredEff.get(t.seasonNumber) ?? new Set<number>();
-                const end = t.endEpisodeNumber ?? t.episodeNumber;
-                for (let n = t.episodeNumber; n <= end; n++) {
-                  set.add(n);
-                }
-                coveredEff.set(t.seasonNumber, set);
-              }
-              for (const [effS, set] of coveredEff) {
-                const mapped = assessment.effMappedPositions.get(effS);
-                let extra = 0;
-                for (const n of set) {
-                  if (!mapped?.has(n)) {
-                    extra++;
-                  }
-                }
-                surplus.set(effS, extra);
-              }
-            }
 
             for (const ps of processableSeasons) {
-              // totalEpisodes stays the aired count the provider reported;
-              // the covered tally is the translated coverage, plus surplus
-              // credit for aired episodes TVDB left out of the mapping.
-              let covered = airedCovered.get(ps.seasonNumber)?.size ?? 0;
-              const stat = assessment.airedSeasonStats.get(ps.seasonNumber);
-              if (stat && stat.mapped < stat.total && stat.effSeason != null) {
-                const pool = surplus.get(stat.effSeason) ?? 0;
-                const credit = Math.min(stat.total - stat.mapped, pool);
-                if (credit > 0) {
-                  covered += credit;
-                  surplus.set(stat.effSeason, pool - credit);
-                }
+              const effSeason =
+                assessment.effective === 'absolute' ? 1 : ps.seasonNumber;
+              if (effComplete.has(effSeason)) {
+                ps.episodes = ps.totalEpisodes;
+              } else {
+                ps.episodes = airedCovered.get(ps.seasonNumber)?.size ?? 0;
               }
-              ps.episodes = covered;
             }
           }
         } catch (e) {
