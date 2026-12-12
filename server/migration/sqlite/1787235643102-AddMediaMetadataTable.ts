@@ -1,4 +1,4 @@
-import { MigrationInterface, QueryRunner } from "typeorm";
+import type { MigrationInterface, QueryRunner } from 'typeorm';
 
 export class AddMediaMetadataTable1787235643102 implements MigrationInterface {
     name = 'AddMediaMetadataTable1787235643102'

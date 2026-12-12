@@ -1,4 +1,4 @@
-import { MigrationInterface, QueryRunner } from "typeorm";
+import type { MigrationInterface, QueryRunner } from 'typeorm';
 
 export class AddMetadataEpisodesAndDetails1787240041173 implements MigrationInterface {
     name = 'AddMetadataEpisodesAndDetails1787240041173'

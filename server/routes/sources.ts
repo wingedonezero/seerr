@@ -177,6 +177,8 @@ sourcesRoutes.delete(
 
 // ---------------- export ----------------
 
+// control characters are exactly what must not reach a file name
+// eslint-disable-next-line no-control-regex
 const unsafeFile = /[\x00-\x1f/\\:*?"<>|]+/g;
 const safeName = (s: string, fallback: string) => {
   const cleaned = s.replace(unsafeFile, ' ').trim().replace(/\.+$/, '');

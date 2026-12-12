@@ -93,8 +93,12 @@ const SourcesManager = ({
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black bg-opacity-70 p-4 backdrop-blur-sm"
+      role="presentation"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose();
       }}
     >
       <div className="relative mt-8 w-full max-w-3xl rounded-lg border border-gray-700 bg-gray-800 p-6 shadow-2xl">

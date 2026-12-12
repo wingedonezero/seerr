@@ -1,4 +1,4 @@
-import { MigrationInterface, QueryRunner } from "typeorm";
+import type { MigrationInterface, QueryRunner } from 'typeorm';
 
 export class AddMediaFlagTable1787241632435 implements MigrationInterface {
     name = 'AddMediaFlagTable1787241632435'
