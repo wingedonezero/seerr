@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
-import { before, describe, it } from 'node:test';
+import { before, describe, it, mock } from 'node:test';
 
-import { MediaStatus, MediaType } from '@server/constants/media';
+import {
+  MediaRequestStatus,
+  MediaStatus,
+  MediaType,
+} from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
 import MediaFlag from '@server/entity/MediaFlag';
 import MediaMetadata from '@server/entity/MediaMetadata';
+import { MediaRequest } from '@server/entity/MediaRequest';
+import Season from '@server/entity/Season';
+import SeasonRequest from '@server/entity/SeasonRequest';
+import { User } from '@server/entity/User';
 import { getSettings } from '@server/lib/settings';
 import { checkUser, isAuthenticated } from '@server/middleware/auth';
 import { setupTestDb } from '@server/test/db';
@@ -15,6 +23,10 @@ import session from 'express-session';
 import request from 'supertest';
 import authRoutes from './auth';
 import gridRoutes from './grid';
+
+// creating a request sends a notification, which would look the title up
+// on TMDB; nothing here is about notifications
+mock.method(MediaRequest, 'sendNotification', async () => undefined);
 
 let app: Express;
 
@@ -199,5 +211,100 @@ describe('POST /grid/flag', () => {
       left.map((f) => f.flag),
       ['tobuy']
     );
+  });
+});
+
+describe('POST /grid/bulk-delete-requests', () => {
+  it('deletes the requests and lets the removal cleanup reset statuses', async () => {
+    const mediaRepository = getRepository(Media);
+    const requestRepository = getRepository(MediaRequest);
+    const requestedBy = await getRepository(User).findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+
+    const movie = await mediaRepository.save(
+      new Media({
+        mediaType: MediaType.MOVIE,
+        tmdbId: 4260,
+        status: MediaStatus.PENDING,
+        status4k: MediaStatus.PENDING,
+      })
+    );
+    const show = await mediaRepository.save(
+      new Media({
+        mediaType: MediaType.TV,
+        tmdbId: 4261,
+        status: MediaStatus.PENDING,
+        status4k: MediaStatus.UNKNOWN,
+        seasons: [new Season({ seasonNumber: 1, status: MediaStatus.PENDING })],
+      })
+    );
+    const created = await requestRepository.save([
+      new MediaRequest({
+        type: MediaType.MOVIE,
+        status: MediaRequestStatus.PENDING,
+        media: movie,
+        requestedBy,
+        is4k: false,
+      }),
+      new MediaRequest({
+        type: MediaType.MOVIE,
+        status: MediaRequestStatus.PENDING,
+        media: movie,
+        requestedBy,
+        is4k: true,
+      }),
+      new MediaRequest({
+        type: MediaType.TV,
+        status: MediaRequestStatus.PENDING,
+        media: show,
+        requestedBy,
+        is4k: false,
+        seasons: [
+          new SeasonRequest({
+            seasonNumber: 1,
+            status: MediaRequestStatus.PENDING,
+          }),
+        ],
+      }),
+    ]);
+    const requestIds = created.map((r) => r.id);
+
+    const admin = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await admin
+      .post('/grid/bulk-delete-requests')
+      .send({ requestIds });
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.body, { deleted: 3 });
+    assert.strictEqual(await requestRepository.count(), 0);
+
+    const movieAfter = await mediaRepository.findOneOrFail({
+      where: { id: movie.id },
+    });
+    const showAfter = await mediaRepository.findOneOrFail({
+      where: { id: show.id },
+      relations: { seasons: true },
+    });
+    assert.strictEqual(movieAfter.status, MediaStatus.UNKNOWN);
+    assert.strictEqual(movieAfter.status4k, MediaStatus.UNKNOWN);
+    assert.strictEqual(showAfter.status, MediaStatus.UNKNOWN);
+    assert.strictEqual(showAfter.seasons[0].status, MediaStatus.UNKNOWN);
+  });
+
+  it('rejects an empty list', async () => {
+    const admin = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await admin
+      .post('/grid/bulk-delete-requests')
+      .send({ requestIds: [] });
+    assert.strictEqual(res.status, 400);
+  });
+
+  it('refuses users who cannot manage requests', async () => {
+    const demo = await loginAs('demo@seerr.dev', 'test1234');
+    const res = await demo
+      .post('/grid/bulk-delete-requests')
+      .send({ requestIds: [1] });
+    assert.strictEqual(res.status, 403);
   });
 });

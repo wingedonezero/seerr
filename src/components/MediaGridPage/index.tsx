@@ -2,6 +2,7 @@ import Button from '@app/components/Common/Button';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import TitleCard from '@app/components/TitleCard';
+import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
 import useVerticalScroll from '@app/hooks/useVerticalScroll';
 import {
@@ -117,6 +118,7 @@ const MediaGridPage = ({
   storageKey,
 }: MediaGridPageProps) => {
   const { hasPermission } = useUser();
+  const { addToast } = useToasts();
   const [tab, setTab] = useState(defaultTab);
   const [queries, setQueries] = useState<Record<string, string>>({});
   const [typeFilter, setTypeFilter] = useState<'all' | 'movie' | 'tv'>('all');
@@ -246,11 +248,18 @@ const MediaGridPage = ({
     ) {
       return;
     }
-    await axios.post('/api/v1/grid/bulk-delete-requests', {
-      requestIds: selectedRequestIds,
-    });
-    setSelected(new Set());
-    setSelectMode(false);
+    try {
+      await axios.post('/api/v1/grid/bulk-delete-requests', {
+        requestIds: selectedRequestIds,
+      });
+      setSelected(new Set());
+      setSelectMode(false);
+    } catch {
+      addToast('Could not delete the selected requests. Nothing was removed.', {
+        appearance: 'error',
+        autoDismiss: true,
+      });
+    }
     mutate();
   };
 

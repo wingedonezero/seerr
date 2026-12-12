@@ -16,6 +16,7 @@ import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
 import { getHostname } from '@server/utils/getHostname';
 import { Router } from 'express';
+import { In } from 'typeorm';
 
 /**
  * Grid API — serves whole-library views (the poster-grid Requests page and
@@ -440,7 +441,11 @@ gridRoutes.post(
     }
     try {
       const requestRepository = getRepository(MediaRequest);
-      const requests = await requestRepository.findByIds(requestIds);
+      // find() (unlike findByIds) loads the eager media/seasons relations,
+      // which upstream's request-removal subscriber needs to reset statuses
+      const requests = await requestRepository.find({
+        where: { id: In(requestIds) },
+      });
       await requestRepository.remove(requests);
       logger.info(`Bulk-deleted ${requests.length} request(s)`, {
         label: 'Grid',
