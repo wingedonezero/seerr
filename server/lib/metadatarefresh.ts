@@ -2,6 +2,7 @@ import { getMetadataProvider } from '@server/api/metadata';
 import TheMovieDb from '@server/api/themoviedb';
 import { ANIME_KEYWORD_ID } from '@server/api/themoviedb/constants';
 import type { TmdbKeyword } from '@server/api/themoviedb/interfaces';
+import Tvdb from '@server/api/tvdb';
 import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
@@ -196,7 +197,7 @@ class MetadataRefresh {
   ): Promise<void> {
     const episodeRepository = getRepository(MetadataEpisode);
     const stored = await episodeRepository.find({
-      where: { metadata: { id: row.id } },
+      where: { metadata: { id: row.id }, orderType: 'aired' },
       relations: { metadata: false },
     });
     const storedPerSeason = new Map<number, number>();
@@ -208,6 +209,7 @@ class MetadataRefresh {
     }
     const ongoing = ONGOING_STATUSES.includes(row.seriesStatus);
     const newestSeason = Math.max(0, ...seasons.map((s) => s.seasonNumber));
+    let episodesChanged = false;
 
     for (const season of seasons) {
       const have = storedPerSeason.get(season.seasonNumber) ?? 0;
@@ -215,6 +217,7 @@ class MetadataRefresh {
       if (have === season.episodeCount && !isLiveSeason) {
         continue;
       }
+      episodesChanged = true;
       try {
         const data = await provider.getTvSeason({
           tvId: row.tmdbId,
@@ -223,6 +226,7 @@ class MetadataRefresh {
         await episodeRepository.manager.transaction(async (em) => {
           await em.delete(MetadataEpisode, {
             metadata: { id: row.id },
+            orderType: 'aired',
             seasonNumber: season.seasonNumber,
           });
           for (const ep of data.episodes ?? []) {
@@ -247,6 +251,113 @@ class MetadataRefresh {
         );
       }
       await sleep(PACE_MS);
+    }
+
+    // Alternate orderings (DVD/absolute) come from TVDB season types and are
+    // matched onto the aired-keyed rows by TVDB episode id. Refetched only
+    // when the episode set itself changed.
+    if (episodesChanged && row.tvdbId && provider instanceof Tvdb) {
+      await this.syncAlternateOrders(row, provider);
+    }
+  }
+
+  private async syncAlternateOrders(
+    row: MediaMetadata,
+    tvdb: Tvdb
+  ): Promise<void> {
+    const episodeRepository = getRepository(MetadataEpisode);
+    try {
+      const [dvd, absolute] = [
+        await tvdb.getEpisodesBySeasonType(row.tvdbId as number, 'dvd'),
+        await tvdb.getEpisodesBySeasonType(row.tvdbId as number, 'absolute'),
+      ];
+      const airedIds = new Set(
+        (
+          await episodeRepository.find({
+            where: { metadata: { id: row.id }, orderType: 'aired' },
+            select: ['providerEpisodeId'],
+          })
+        )
+          .map((e) => e.providerEpisodeId)
+          .filter((id): id is number => id != null)
+      );
+      await episodeRepository.manager.transaction(async (em) => {
+        // Entities shared with the aired list get their alternate numbers on
+        // the aired row; entities that exist ONLY in this ordering (combined
+        // cuts etc.) are stored as ordering-native rows — TVDB models those
+        // as their own records and dropping them loses real episodes.
+        await em.delete(MetadataEpisode, {
+          metadata: { id: row.id },
+          orderType: 'dvd',
+        });
+        await em.delete(MetadataEpisode, {
+          metadata: { id: row.id },
+          orderType: 'absolute',
+        });
+        for (const ep of dvd) {
+          if (airedIds.has(ep.id)) {
+            await em.update(
+              MetadataEpisode,
+              {
+                metadata: { id: row.id },
+                orderType: 'aired',
+                providerEpisodeId: ep.id,
+              },
+              { dvdSeasonNumber: ep.seasonNumber, dvdEpisodeNumber: ep.number }
+            );
+          } else {
+            await em.save(
+              new MetadataEpisode({
+                metadata: row,
+                orderType: 'dvd',
+                seasonNumber: ep.seasonNumber,
+                episodeNumber: ep.number,
+                title: ep.name ?? '',
+                airDate: ep.aired ?? null,
+                runtime: ep.runtime ?? null,
+                providerEpisodeId: ep.id,
+              })
+            );
+          }
+        }
+        for (const ep of absolute) {
+          if (airedIds.has(ep.id)) {
+            await em.update(
+              MetadataEpisode,
+              {
+                metadata: { id: row.id },
+                orderType: 'aired',
+                providerEpisodeId: ep.id,
+              },
+              { absoluteNumber: ep.number }
+            );
+          } else {
+            await em.save(
+              new MetadataEpisode({
+                metadata: row,
+                orderType: 'absolute',
+                seasonNumber: 1,
+                episodeNumber: ep.number,
+                title: ep.name ?? '',
+                airDate: ep.aired ?? null,
+                runtime: ep.runtime ?? null,
+                providerEpisodeId: ep.id,
+              })
+            );
+          }
+        }
+      });
+      if (dvd.length || absolute.length) {
+        logger.debug(
+          `Alternate orderings stored for tvdb:${row.tvdbId} (dvd: ${dvd.length}, absolute: ${absolute.length})`,
+          { label: 'Metadata Refresh' }
+        );
+      }
+    } catch (e) {
+      logger.warn(
+        `Alternate-order sync failed for tvdb:${row.tvdbId}: ${e.message}`,
+        { label: 'Metadata Refresh' }
+      );
     }
   }
 

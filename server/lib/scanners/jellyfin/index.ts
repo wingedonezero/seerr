@@ -15,6 +15,8 @@ import type {
 import { MediaServerType } from '@server/constants/server';
 import { getRepository } from '@server/datasource';
 import { User } from '@server/entity/User';
+import type { JellyfinEpisodeTuple } from '@server/lib/orderdetection';
+import { assessOrder } from '@server/lib/orderdetection';
 import type {
   ProcessableEpisode,
   ProcessableSeason,
@@ -284,6 +286,7 @@ class JellyfinScanner
         const jellyfinSeasons = await this.jfClient.getSeasons(Id);
 
         const processableSeasons: ProcessableSeason[] = [];
+        const jellyfinTuples: JellyfinEpisodeTuple[] = [];
 
         const settings = getSettings();
         const filteredSeasons = settings.main.enableSpecialEpisodes
@@ -332,6 +335,20 @@ class JellyfinScanner
                 }
 
                 totalStandard += episodeCount;
+
+                if (episode.IndexNumber != null) {
+                  jellyfinTuples.push({
+                    seasonNumber: Number(
+                      matchedJellyfinSeason.IndexNumber ?? season.season_number
+                    ),
+                    episodeNumber: Number(episode.IndexNumber),
+                    endEpisodeNumber:
+                      episode.IndexNumberEnd != null
+                        ? Number(episode.IndexNumberEnd)
+                        : undefined,
+                    name: episode.Name ?? '',
+                  });
+                }
               }
 
               if (settings.main.enableEpisodeAvailability) {
@@ -384,6 +401,20 @@ class JellyfinScanner
                 if (hasStandard) totalStandard += episodeCount;
                 if (has4k) total4k += episodeCount;
 
+                if (episode.IndexNumber != null) {
+                  jellyfinTuples.push({
+                    seasonNumber: Number(
+                      matchedJellyfinSeason.IndexNumber ?? season.season_number
+                    ),
+                    episodeNumber: Number(episode.IndexNumber),
+                    endEpisodeNumber:
+                      episode.IndexNumberEnd != null
+                        ? Number(episode.IndexNumberEnd)
+                        : undefined,
+                    name: episode.Name ?? '',
+                  });
+                }
+
                 if (
                   settings.main.enableEpisodeAvailability &&
                   (hasStandard || has4k)
@@ -430,6 +461,80 @@ class JellyfinScanner
               episodes4k: 0,
             });
           }
+        }
+
+        // Order-awareness: if this library uses DVD/absolute numbering (per
+        // tuple/title scoring against stored orderings, or a manual
+        // override), compare season completeness in THAT ordering — a
+        // 19-episode DVD season stops reading as 19-of-20-aired.
+        try {
+          const assessment = await assessOrder('tv', tvShow.id, jellyfinTuples);
+          if (
+            assessment &&
+            assessment.effective !== 'aired' &&
+            assessment.expectedNumbersBySeason.size > 0
+          ) {
+            // What the library covers, in its own (effective) numbering,
+            // with combined-file spans expanded.
+            const coveredEff = new Map<number, Set<number>>();
+            for (const t of jellyfinTuples) {
+              const set = coveredEff.get(t.seasonNumber) ?? new Set<number>();
+              const end = t.endEpisodeNumber ?? t.episodeNumber;
+              for (let n = t.episodeNumber; n <= end; n++) {
+                set.add(n);
+              }
+              coveredEff.set(t.seasonNumber, set);
+            }
+
+            // Primary rule — the scan decides which order is valid, and
+            // completeness is judged against THAT ordering's own full list
+            // (aired-shared entities AND ordering-native ones like combined
+            // premieres). A season complete in the library's order marks the
+            // corresponding aired season complete outright.
+            const effComplete = new Set<number>();
+            for (const [effS, expected] of assessment.expectedNumbersBySeason) {
+              const covered = coveredEff.get(effS);
+              if (
+                expected.size > 0 &&
+                covered &&
+                [...expected].every((n) => covered.has(n))
+              ) {
+                effComplete.add(effS);
+              }
+            }
+
+            // Fallback for partial seasons: translate covered shared
+            // entities back to aired positions (one disc episode may credit
+            // several aired ones; credits can cross seasons).
+            const airedCovered = new Map<number, Set<number>>();
+            for (const t of jellyfinTuples) {
+              const end = t.endEpisodeNumber ?? t.episodeNumber;
+              for (let n = t.episodeNumber; n <= end; n++) {
+                for (const [as, ae] of assessment.toAired.get(
+                  `${t.seasonNumber}:${n}`
+                ) ?? []) {
+                  const set = airedCovered.get(as) ?? new Set<number>();
+                  set.add(ae);
+                  airedCovered.set(as, set);
+                }
+              }
+            }
+
+            for (const ps of processableSeasons) {
+              const effSeason =
+                assessment.effective === 'absolute' ? 1 : ps.seasonNumber;
+              if (effComplete.has(effSeason)) {
+                ps.episodes = ps.totalEpisodes;
+              } else {
+                ps.episodes = airedCovered.get(ps.seasonNumber)?.size ?? 0;
+              }
+            }
+          }
+        } catch (e) {
+          this.log(
+            `Order assessment failed for ${tvShow.name}: ${e.message}`,
+            'debug'
+          );
         }
 
         await this.processShow(

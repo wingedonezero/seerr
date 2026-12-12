@@ -19,7 +19,7 @@ import MediaMetadata from './MediaMetadata';
  * onto the same rows rather than duplicating them.
  */
 @Entity()
-@Unique(['metadata', 'seasonNumber', 'episodeNumber'])
+@Unique(['metadata', 'orderType', 'seasonNumber', 'episodeNumber'])
 class MetadataEpisode {
   @PrimaryGeneratedColumn()
   public id: number;
@@ -27,6 +27,17 @@ class MetadataEpisode {
   @Index()
   @ManyToOne(() => MediaMetadata, { onDelete: 'CASCADE', nullable: false })
   public metadata: MediaMetadata;
+
+  /**
+   * 'aired' rows are the canonical episodes (seasonNumber/episodeNumber are
+   * aired positions; dvd/absolute columns carry alternate numbers when TVDB
+   * maps the same entity). 'dvd'/'absolute' rows are ORDERING-NATIVE
+   * episodes — entities that exist only in that ordering (e.g. a combined
+   * 90-minute premiere that TVDB models as its own record); for those,
+   * seasonNumber/episodeNumber are positions within that ordering.
+   */
+  @Column({ type: 'varchar', default: 'aired' })
+  public orderType: string;
 
   @Column()
   public seasonNumber: number;
