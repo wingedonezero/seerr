@@ -1,0 +1,41 @@
+# Fork manifest
+
+This is wingedonezero's personal fork of [seerr-team/seerr](https://github.com/seerr-team/seerr),
+run as a single-user instance on Tower. It diverges deliberately: features land here
+that upstream would not take (disc/source library, request-tab redesign, DVD-order
+support), and upstream is only merged selectively.
+
+- **Forked from**: upstream `main` at `18a90b4ed962cc56abc9087e305da5c18a3c7275` (v3.5.2, 2026-11-12)
+- **Previous base**: v3.4.1. The fork as it stood on that base is kept on the branch
+  `custom-v3.4.1`. Features are being re-applied onto v3.5.2 one at a time; the plan and
+  the status of each is in `docs/_fork/reapply-review.md`.
+- **Upstream remote**: none kept configured — Git GUIs auto-fetch remotes and drag in
+  upstream's ~155 tags and branch spam. To sync, add it temporarily in a terminal:
+  `git remote add upstream https://github.com/seerr-team/seerr.git`,
+  `git fetch upstream --no-tags main`, review/cherry-pick, then `git remote remove upstream`.
+- **Image**: `ghcr.io/wingedonezero/seerr:latest`, built by `.github/workflows/build.yml`
+  on every push to `main` (amd64 only). The workflow is not on this base yet: it is held
+  back until the re-applied features are ready, so that a half-ported `main` does not
+  replace the running image.
+
+## Working agreements
+
+- Keep our changes in clearly-owned files/namespaces where possible so upstream
+  cherry-picks touch us minimally.
+- Every divergence gets a row in the log below.
+- To review upstream movement: `git fetch upstream && git log main..upstream/main --oneline`.
+  Cherry-pick individual fixes rather than wholesale merges once the UI diverges.
+- Upstream work branches can be fetched one-off into `refs/remotes/tmp/<name>`;
+  never push `tmp/*` refs.
+- New database tables must be added to the `entities` list in `server/datasource.ts`
+  (upstream registers entities explicitly since v3.5.0).
+- Generated SQLite migrations must not rebuild `user_push_subscription`; upstream dropped
+  its `auth` unique constraint by hand and the generator keeps trying to put it back.
+
+## Divergence log
+
+| Date | Change | Files/areas | Why |
+|------|--------|-------------|-----|
+| 2026-12-12 | Rebased the fork onto v3.5.2; removed upstream's 19 workflows and their lock file | `.github/workflows/` | Personal fork: no releases, docs, helm, cypress infra |
+| 2026-12-12 | Added this manifest and the re-apply review | `FORK.md`, `docs/_fork/` | Track what we changed and why |
+| 2026-12-12 | Ignore the runtime cache dir created by local test runs | `.gitignore` | Keeps test output out of git |
