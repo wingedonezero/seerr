@@ -23,6 +23,7 @@ import RequestButton from '@app/components/RequestButton';
 import Slider from '@app/components/Slider';
 import SourcesManager from '@app/components/SourcesManager';
 import StatusBadge from '@app/components/StatusBadge';
+import VersionsPanel from '@app/components/VersionsPanel';
 import useDeepLinks from '@app/hooks/useDeepLinks';
 import useLocale from '@app/hooks/useLocale';
 import useSettings from '@app/hooks/useSettings';
@@ -581,6 +582,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
                 ))}
           </span>
         </div>
+        <VersionsPanel mediaType="movie" tmdbId={data.id} />
         {showSources && (
           <SourcesManager
             mediaType="movie"

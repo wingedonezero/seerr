@@ -28,6 +28,7 @@ import StatusBadge from '@app/components/StatusBadge';
 import type { OrderedEpisode } from '@app/components/TvDetails/OrderedSeason';
 import OrderedSeason from '@app/components/TvDetails/OrderedSeason';
 import Season from '@app/components/TvDetails/Season';
+import VersionsPanel from '@app/components/VersionsPanel';
 import useDeepLinks from '@app/hooks/useDeepLinks';
 import useLocale from '@app/hooks/useLocale';
 import useSettings from '@app/hooks/useSettings';
@@ -855,6 +856,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
               ))}
             </div>
           )}
+          <VersionsPanel mediaType="tv" tmdbId={data.id} />
           <div className="flex items-center gap-3 py-4">
             <h2>{intl.formatMessage(messages.seasonstitle)}</h2>
             {orderedData && (

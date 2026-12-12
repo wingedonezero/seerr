@@ -1,3 +1,4 @@
+import JellyfinAPI from '@server/api/jellyfin';
 import { MediaStatus, MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Episode from '@server/entity/Episode';
@@ -5,11 +6,15 @@ import Media from '@server/entity/Media';
 import MediaFlag from '@server/entity/MediaFlag';
 import MediaMetadata from '@server/entity/MediaMetadata';
 import { MediaRequest } from '@server/entity/MediaRequest';
+import MediaVersion from '@server/entity/MediaVersion';
 import MetadataEpisode from '@server/entity/MetadataEpisode';
+import { User } from '@server/entity/User';
 import metadataRefresh from '@server/lib/metadatarefresh';
 import { Permission } from '@server/lib/permissions';
+import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
+import { getHostname } from '@server/utils/getHostname';
 import { Router } from 'express';
 
 /**
@@ -269,6 +274,105 @@ gridRoutes.get('/episodes/:mediaType/:tmdbId', async (req, res, next) => {
           episodeCount: stat.total,
         })),
     });
+  } catch (e) {
+    return next({ status: 500, message: e.message });
+  }
+});
+
+/** Library versions of a title (deliberate Jellyfin duplicates), from scan data. */
+gridRoutes.get('/versions/:mediaType/:tmdbId', async (req, res, next) => {
+  const mediaType = req.params.mediaType === 'tv' ? 'tv' : 'movie';
+  const tmdbId = Number(req.params.tmdbId);
+  try {
+    const rows = await getRepository(MediaVersion).find({
+      where: { tmdbId, mediaType },
+      order: { isMain: 'DESC', label: 'ASC' },
+    });
+    return res.status(200).json({
+      versions: rows.map((v) => ({
+        id: v.id,
+        title: v.title,
+        label: v.label,
+        isMain: v.isMain,
+        coverage: JSON.parse(v.coverage || '[]'),
+        lastSeenAt: v.lastSeenAt,
+      })),
+    });
+  } catch (e) {
+    return next({ status: 500, message: e.message });
+  }
+});
+
+/** Flat file listing per version, live from Jellyfin's database (no disk touch). */
+gridRoutes.get('/files/:mediaType/:tmdbId', async (req, res, next) => {
+  const mediaType = req.params.mediaType === 'tv' ? 'tv' : 'movie';
+  const tmdbId = Number(req.params.tmdbId);
+  try {
+    const versions = await getRepository(MediaVersion).find({
+      where: { tmdbId, mediaType },
+      order: { isMain: 'DESC', label: 'ASC' },
+    });
+    const settings = getSettings();
+    const admin = await getRepository(User).findOne({
+      where: {},
+      select: ['id', 'jellyfinUserId', 'jellyfinDeviceId'],
+      order: { id: 'ASC' },
+    });
+    const jf = new JellyfinAPI(
+      getHostname(),
+      settings.jellyfin.apiKey,
+      admin?.jellyfinDeviceId
+    );
+    jf.setUserId(admin?.jellyfinUserId ?? '');
+
+    const out = [];
+    for (const v of versions) {
+      const files: {
+        season?: number;
+        episode?: number;
+        episodeEnd?: number;
+        name?: string;
+        path: string;
+        size?: number;
+      }[] = [];
+      try {
+        if (mediaType === 'movie') {
+          const item = await jf.getItemData(v.jellyfinItemId);
+          for (const ms of item?.MediaSources ?? []) {
+            files.push({ path: ms.Path, size: ms.Size });
+          }
+        } else {
+          const seasons = await jf.getSeasons(v.jellyfinItemId);
+          for (const season of seasons) {
+            const episodes = await jf.getEpisodes(v.jellyfinItemId, season.Id, {
+              includeMediaInfo: true,
+            });
+            for (const ep of episodes) {
+              files.push({
+                season: ep.ParentIndexNumber,
+                episode: ep.IndexNumber,
+                episodeEnd: ep.IndexNumberEnd,
+                name: ep.Name,
+                path: ep.MediaSources?.[0]?.Path ?? '',
+                size: ep.MediaSources?.[0]?.Size,
+              });
+            }
+          }
+        }
+      } catch (e) {
+        logger.warn(
+          `File listing failed for version "${v.title}": ${e.message}`,
+          { label: 'Grid' }
+        );
+      }
+      out.push({
+        title: v.title,
+        label: v.label,
+        isMain: v.isMain,
+        files,
+      });
+    }
+    return res.status(200).json({ versions: out });
   } catch (e) {
     return next({ status: 500, message: e.message });
   }

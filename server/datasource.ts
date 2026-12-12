@@ -8,6 +8,7 @@ import MediaFlag from '@server/entity/MediaFlag';
 import MediaMetadata from '@server/entity/MediaMetadata';
 import { MediaRequest } from '@server/entity/MediaRequest';
 import MediaSource from '@server/entity/MediaSource';
+import MediaVersion from '@server/entity/MediaVersion';
 import MetadataEpisode from '@server/entity/MetadataEpisode';
 import OverrideRule from '@server/entity/OverrideRule';
 import Season from '@server/entity/Season';
@@ -41,6 +42,7 @@ const entities = [
   MediaMetadata,
   MediaRequest,
   MediaSource,
+  MediaVersion,
   MetadataEpisode,
   OverrideRule,
   Season,
