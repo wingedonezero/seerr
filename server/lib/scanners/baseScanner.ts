@@ -5,6 +5,7 @@ import {
   MediaType,
 } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
+import Episode from '@server/entity/Episode';
 import Media from '@server/entity/Media';
 import MediaRequest from '@server/entity/MediaRequest';
 import Season from '@server/entity/Season';
@@ -13,6 +14,7 @@ import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import AsyncLock from '@server/utils/asyncLock';
 import { randomUUID } from 'crypto';
+import { In } from 'typeorm';
 
 // Default scan rates (can be overidden)
 const BUNDLE_SIZE = 20;
@@ -50,6 +52,12 @@ interface ProcessOptions {
   hasFile?: boolean;
 }
 
+export interface ProcessableEpisode {
+  episodeNumber: number;
+  hasFile: boolean;
+  hasFile4k?: boolean;
+}
+
 export interface ProcessableSeason {
   seasonNumber: number;
   totalEpisodes: number;
@@ -57,6 +65,7 @@ export interface ProcessableSeason {
   episodes4k: number;
   is4kOverride?: boolean;
   processing?: boolean;
+  episodeDetails?: ProcessableEpisode[];
 }
 
 class BaseScanner<T> {
@@ -541,6 +550,7 @@ class BaseScanner<T> {
         media.status = this.rollUpShowStatus(media, seasons, false);
         media.status4k = this.rollUpShowStatus(media, seasons, true);
         await mediaRepository.save(media);
+        await this.syncEpisodeDetails(seasons, media.seasons, is4k);
         this.log(`Updating existing title: ${title}`);
 
         if (
@@ -652,6 +662,7 @@ class BaseScanner<T> {
                   : MediaStatus.UNKNOWN,
         });
         await mediaRepository.save(newMedia);
+        await this.syncEpisodeDetails(seasons, newMedia.seasons, is4k);
         this.log(`Saved ${title}`);
       }
     });
@@ -704,6 +715,110 @@ class BaseScanner<T> {
           : media[statusKey] === MediaStatus.DELETED
             ? MediaStatus.DELETED
             : MediaStatus.UNKNOWN;
+  }
+
+  private async syncEpisodeDetails(
+    seasons: ProcessableSeason[],
+    dbSeasons: Season[],
+    is4k: boolean
+  ): Promise<void> {
+    const seasonsWithDetails = seasons.filter(
+      (season) => season.episodeDetails && season.episodeDetails.length > 0
+    );
+    if (seasonsWithDetails.length === 0) {
+      return;
+    }
+
+    const seasonByNumber = new Map(
+      dbSeasons.map((season) => [season.seasonNumber, season])
+    );
+    const targetSeasonIds = seasonsWithDetails
+      .map((season) => seasonByNumber.get(season.seasonNumber)?.id)
+      .filter((id): id is number => id != null);
+    if (targetSeasonIds.length === 0) {
+      return;
+    }
+
+    const episodeRepository = getRepository(Episode);
+    const existingEpisodes = await episodeRepository.find({
+      where: { season: { id: In(targetSeasonIds) } },
+      relations: ['season'],
+    });
+
+    const existingBySeasonAndNumber = new Map<string, Episode>();
+    for (const episode of existingEpisodes) {
+      const episodeSeason = await episode.season;
+      if (!episodeSeason) {
+        continue;
+      }
+      existingBySeasonAndNumber.set(
+        `${episodeSeason.id}-${episode.episodeNumber}`,
+        episode
+      );
+    }
+
+    const toSave: Episode[] = [];
+    for (const season of seasonsWithDetails) {
+      const dbSeason = seasonByNumber.get(season.seasonNumber);
+      if (!dbSeason?.id || !season.episodeDetails) {
+        continue;
+      }
+
+      for (const episodeDetail of season.episodeDetails) {
+        const key = `${dbSeason.id}-${episodeDetail.episodeNumber}`;
+        const existingEpisode = existingBySeasonAndNumber.get(key);
+
+        if (existingEpisode) {
+          let changed = false;
+          const statusField = is4k ? 'status4k' : 'status';
+          const currentStatus = existingEpisode[statusField];
+
+          if (episodeDetail.hasFile) {
+            if (currentStatus !== MediaStatus.AVAILABLE) {
+              existingEpisode[statusField] = MediaStatus.AVAILABLE;
+              changed = true;
+            }
+          }
+
+          if (this.enable4kShow && episodeDetail.hasFile4k && !is4k) {
+            if (existingEpisode.status4k !== MediaStatus.AVAILABLE) {
+              existingEpisode.status4k = MediaStatus.AVAILABLE;
+              changed = true;
+            }
+          }
+
+          if (changed) {
+            toSave.push(existingEpisode);
+          }
+        } else if (
+          episodeDetail.hasFile ||
+          (this.enable4kShow && episodeDetail.hasFile4k)
+        ) {
+          // Only persist episodes that have a file on at least one tier.
+          const newEpisode = new Episode({
+            episodeNumber: episodeDetail.episodeNumber,
+            status: episodeDetail.hasFile
+              ? is4k
+                ? MediaStatus.UNKNOWN
+                : MediaStatus.AVAILABLE
+              : MediaStatus.UNKNOWN,
+            status4k:
+              this.enable4kShow && episodeDetail.hasFile4k
+                ? MediaStatus.AVAILABLE
+                : is4k && episodeDetail.hasFile
+                  ? MediaStatus.AVAILABLE
+                  : MediaStatus.UNKNOWN,
+            season: Promise.resolve(dbSeason),
+          });
+          toSave.push(newEpisode);
+          existingBySeasonAndNumber.set(key, newEpisode);
+        }
+      }
+    }
+
+    if (toSave.length > 0) {
+      await episodeRepository.save(toSave);
+    }
   }
 
   /**

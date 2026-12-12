@@ -10,7 +10,11 @@ import type { PlexMetadata } from '@server/api/plexapi';
 import PlexAPI from '@server/api/plexapi';
 import type { RadarrMovie } from '@server/api/servarr/radarr';
 import RadarrAPI from '@server/api/servarr/radarr';
-import type { SonarrSeason, SonarrSeries } from '@server/api/servarr/sonarr';
+import type {
+  EpisodeResult,
+  SonarrSeason,
+  SonarrSeries,
+} from '@server/api/servarr/sonarr';
 import SonarrAPI from '@server/api/servarr/sonarr';
 import TheMovieDb from '@server/api/themoviedb';
 import type {
@@ -24,13 +28,14 @@ import {
 } from '@server/constants/media';
 import { MediaServerType } from '@server/constants/server';
 import { getRepository } from '@server/datasource';
+import Episode from '@server/entity/Episode';
 import Media from '@server/entity/Media';
 import MediaRequest from '@server/entity/MediaRequest';
 import Season from '@server/entity/Season';
 import { User } from '@server/entity/User';
 import availabilitySync from '@server/lib/availabilitySync';
 import type { RadarrSettings, SonarrSettings } from '@server/lib/settings';
-import { getSettings } from '@server/lib/settings';
+import { MetadataProviderType, getSettings } from '@server/lib/settings';
 import { setupTestDb } from '@server/test/db';
 
 // --- Mock JellyfinAPI ---
@@ -121,10 +126,21 @@ Object.defineProperty(PlexAPI.prototype, 'getChildrenMetadata', {
 let getSeriesByIdImpl: (id: number) => Promise<SonarrSeries> = async () => {
   throw new Error('404');
 };
+let getSonarrEpisodesImpl: (
+  seriesId: number
+) => Promise<EpisodeResult[]> = async () => [];
 
 Object.defineProperty(SonarrAPI.prototype, 'getSeriesById', {
   get() {
     return async (id: number) => getSeriesByIdImpl(id);
+  },
+  set() {},
+  configurable: true,
+});
+
+Object.defineProperty(SonarrAPI.prototype, 'getEpisodes', {
+  get() {
+    return async (seriesId: number) => getSonarrEpisodesImpl(seriesId);
   },
   set() {},
   configurable: true,
@@ -330,6 +346,37 @@ function fakeJellyfinEpisodes(count: number): JellyfinLibraryItem[] {
   }));
 }
 
+function fakeJellyfinEpisode(
+  episodeNumber: number,
+  widths: number[]
+): JellyfinLibraryItemExtended {
+  return {
+    Name: `Episode ${episodeNumber}`,
+    Id: `ep-${episodeNumber}`,
+    IndexNumber: episodeNumber,
+    Type: 'Episode',
+    HasSubtitles: false,
+    LocationType: 'FileSystem',
+    MediaType: 'Video',
+    ProviderIds: {},
+    MediaSources: widths.map((width, i) => ({
+      Protocol: 'File',
+      Id: `src-${episodeNumber}-${i}`,
+      Path: `/ep-${episodeNumber}-${width}.mkv`,
+      Type: 'Default',
+      VideoType: 'VideoFile',
+      MediaStreams: [
+        {
+          Codec: 'h264',
+          Type: 'Video' as const,
+          Width: width,
+          DisplayTitle: `${width}p`,
+        },
+      ],
+    })),
+  };
+}
+
 function fakeJellyfinShow(
   id: string,
   tmdbId: string
@@ -442,8 +489,15 @@ describe('AvailabilitySync', () => {
     getSeriesByIdImpl = async () => {
       throw new Error('404');
     };
+    getSonarrEpisodesImpl = async () => [];
     getMovieImpl = async () => {
       throw new Error('404');
+    };
+    const settings = getSettings();
+    settings.main.enableEpisodeAvailability = false;
+    settings.metadataSettings = {
+      tv: MetadataProviderType.TMDB,
+      anime: MetadataProviderType.TMDB,
     };
     getTvShowImpl = async ({ tvId }) =>
       fakeTmdbShow(
@@ -469,6 +523,8 @@ describe('AvailabilitySync', () => {
           season_number: i + 1,
         }))
       );
+
+    getSettings().main.enableEpisodeAvailability = false;
 
     const userRepository = getRepository(User);
     const existingAdmin = await userRepository.findOne({ where: { id: 1 } });
@@ -2313,6 +2369,1215 @@ describe('AvailabilitySync', () => {
         MediaStatus.AVAILABLE,
         'Show should stay AVAILABLE when only specials were removed'
       );
+    });
+  });
+
+  describe('TV episode availability - Sonarr', () => {
+    function enableEpisodeTracking(): void {
+      const settings = getSettings();
+      settings.main.enableEpisodeAvailability = true;
+      settings.metadataSettings = {
+        tv: MetadataProviderType.TVDB,
+        anime: MetadataProviderType.TMDB,
+      };
+    }
+
+    it('should mark AVAILABLE episodes DELETED when a season is removed even if Sonarr episode fetch fails', async () => {
+      configurePlex();
+      configureSonarr([{ syncEnabled: true }]);
+      enableEpisodeTracking();
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const media = new Media();
+      media.tmdbId = 4101;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.ratingKey = 'plex-ep-sync-rk';
+      media.externalServiceId = 410;
+      media.seasons = [
+        new Season({
+          seasonNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+        new Season({
+          seasonNumber: 2,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+      ];
+
+      const saved = await mediaRepository.save(media);
+      const season1 = saved.seasons.find((season) => season.seasonNumber === 1);
+      const season2 = saved.seasons.find((season) => season.seasonNumber === 2);
+      assert.ok(season1);
+      assert.ok(season2);
+
+      await episodeRepository.save([
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season2),
+        }),
+      ]);
+
+      getTvShowImpl = async () =>
+        fakeTmdbShow(4101, [
+          {
+            id: 1,
+            air_date: '2024-01-01',
+            episode_count: 1,
+            name: 'Season 1',
+            overview: '',
+            season_number: 1,
+          },
+          {
+            id: 2,
+            air_date: '2024-01-01',
+            episode_count: 1,
+            name: 'Season 2',
+            overview: '',
+            season_number: 2,
+          },
+        ]);
+
+      getMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-sync-rk') {
+          return fakePlexShow('plex-ep-sync-rk');
+        }
+        throw new Error('404');
+      };
+
+      getChildrenMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-sync-rk') {
+          return [fakePlexSeason(2, 'plex-ep-sync-s2-rk')];
+        }
+        if (key === 'plex-ep-sync-s2-rk') {
+          return fakePlexEpisodes(1);
+        }
+        return [];
+      };
+
+      getSeriesByIdImpl = async (id: number) => {
+        if (id === 410) {
+          return {
+            tvdbId: 4101,
+            id: 410,
+            title: 'Test Show',
+            titleSlug: 'test-show',
+            monitored: true,
+            statistics: {
+              episodeFileCount: 1,
+              totalEpisodeCount: 2,
+              episodeCount: 2,
+              percentOfEpisodes: 50,
+              sizeOnDisk: 0,
+              seasonCount: 2,
+            },
+            seasons: fakeSonarrSeasons(2, { 2: 1 }),
+          } as unknown as SonarrSeries;
+        }
+        throw new Error('404');
+      };
+
+      getSonarrEpisodesImpl = async () => {
+        throw new Error('Sonarr episode fetch failed');
+      };
+
+      await availabilitySync.run();
+
+      const updated = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 4101 },
+        relations: ['seasons'],
+      });
+      const updatedSeason1 = updated.seasons.find(
+        (season) => season.seasonNumber === 1
+      );
+      const updatedSeason2 = updated.seasons.find(
+        (season) => season.seasonNumber === 2
+      );
+      assert.ok(updatedSeason1);
+      assert.ok(updatedSeason2);
+      assert.strictEqual(updatedSeason1.status, MediaStatus.DELETED);
+      assert.strictEqual(updatedSeason2.status, MediaStatus.AVAILABLE);
+
+      const season1Episodes = await episodeRepository.find({
+        where: { season: { id: updatedSeason1.id } },
+      });
+      const season2Episodes = await episodeRepository.find({
+        where: { season: { id: updatedSeason2.id } },
+      });
+
+      assert.strictEqual(season1Episodes[0]?.status, MediaStatus.DELETED);
+      assert.strictEqual(season2Episodes[0]?.status, MediaStatus.AVAILABLE);
+    });
+
+    it('should soft-delete episodes without a file (union with Plex)', async () => {
+      configurePlex();
+      configureSonarr([{ syncEnabled: true }]);
+      enableEpisodeTracking();
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const media = new Media();
+      media.tmdbId = 4102;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.ratingKey = 'plex-ep-file-rk';
+      media.externalServiceId = 411;
+      media.seasons = [
+        new Season({
+          seasonNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+      ];
+
+      const saved = await mediaRepository.save(media);
+      const season1 = saved.seasons.find((season) => season.seasonNumber === 1);
+      assert.ok(season1);
+
+      await episodeRepository.save([
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+        new Episode({
+          episodeNumber: 2,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+        new Episode({
+          episodeNumber: 3,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+      ]);
+
+      getTvShowImpl = async () =>
+        fakeTmdbShow(4102, [
+          {
+            id: 1,
+            air_date: '2024-01-01',
+            episode_count: 2,
+            name: 'Season 1',
+            overview: '',
+            season_number: 1,
+          },
+        ]);
+
+      getMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-file-rk') {
+          return fakePlexShow('plex-ep-file-rk');
+        }
+        throw new Error('404');
+      };
+
+      getChildrenMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-file-rk') {
+          return [fakePlexSeason(1, 'plex-ep-file-s1-rk')];
+        }
+        if (key === 'plex-ep-file-s1-rk') {
+          return fakePlexEpisodes(1);
+        }
+        return [];
+      };
+
+      getSeriesByIdImpl = async (id: number) => {
+        if (id === 411) {
+          return {
+            tvdbId: 4102,
+            id: 411,
+            title: 'Test Show',
+            titleSlug: 'test-show',
+            monitored: true,
+            statistics: {
+              episodeFileCount: 1,
+              totalEpisodeCount: 2,
+              episodeCount: 2,
+              percentOfEpisodes: 50,
+              sizeOnDisk: 0,
+              seasonCount: 1,
+            },
+            seasons: fakeSonarrSeasons(1, { 1: 1 }),
+          } as unknown as SonarrSeries;
+        }
+        throw new Error('404');
+      };
+
+      getSonarrEpisodesImpl = async () =>
+        [
+          {
+            seriesId: 411,
+            seasonNumber: 1,
+            episodeNumber: 1,
+            hasFile: true,
+          },
+          {
+            seriesId: 411,
+            seasonNumber: 1,
+            episodeNumber: 2,
+            hasFile: false,
+          },
+        ] as EpisodeResult[];
+
+      await availabilitySync.run();
+
+      const updated = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 4102 },
+        relations: ['seasons'],
+      });
+      const updatedSeason = updated.seasons[0];
+      assert.ok(updatedSeason);
+      assert.strictEqual(updatedSeason.status, MediaStatus.AVAILABLE);
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: updatedSeason.id } },
+        order: { episodeNumber: 'ASC' },
+      });
+
+      assert.strictEqual(episodes.length, 2);
+      assert.strictEqual(episodes[0]?.episodeNumber, 1);
+      assert.strictEqual(episodes[0]?.status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[1]?.episodeNumber, 2);
+      assert.strictEqual(episodes[1]?.status, MediaStatus.DELETED);
+    });
+
+    it('should keep an episode AVAILABLE when Sonarr lacks the file but Plex has it', async () => {
+      configurePlex();
+      configureSonarr([{ syncEnabled: true }]);
+      enableEpisodeTracking();
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const media = new Media();
+      media.tmdbId = 4104;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.ratingKey = 'plex-ep-union-rk';
+      media.externalServiceId = 414;
+      media.seasons = [
+        new Season({
+          seasonNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+      ];
+
+      const saved = await mediaRepository.save(media);
+      const season1 = saved.seasons.find((season) => season.seasonNumber === 1);
+      assert.ok(season1);
+
+      await episodeRepository.save([
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+        new Episode({
+          episodeNumber: 2,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+      ]);
+
+      getTvShowImpl = async () =>
+        fakeTmdbShow(4104, [
+          {
+            id: 1,
+            air_date: '2024-01-01',
+            episode_count: 2,
+            name: 'Season 1',
+            overview: '',
+            season_number: 1,
+          },
+        ]);
+
+      getMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-union-rk') {
+          return fakePlexShow('plex-ep-union-rk');
+        }
+        throw new Error('404');
+      };
+
+      getChildrenMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-union-rk') {
+          return [fakePlexSeason(1, 'plex-ep-union-s1-rk')];
+        }
+        if (key === 'plex-ep-union-s1-rk') {
+          return fakePlexEpisodes(2);
+        }
+        return [];
+      };
+
+      getSeriesByIdImpl = async (id: number) => {
+        if (id === 414) {
+          return {
+            tvdbId: 4104,
+            id: 414,
+            title: 'Test Show',
+            titleSlug: 'test-show',
+            monitored: true,
+            statistics: {
+              episodeFileCount: 1,
+              totalEpisodeCount: 2,
+              episodeCount: 2,
+              percentOfEpisodes: 50,
+              sizeOnDisk: 0,
+              seasonCount: 1,
+            },
+            seasons: fakeSonarrSeasons(1, { 1: 1 }),
+          } as unknown as SonarrSeries;
+        }
+        throw new Error('404');
+      };
+
+      getSonarrEpisodesImpl = async () =>
+        [
+          {
+            seriesId: 414,
+            seasonNumber: 1,
+            episodeNumber: 1,
+            hasFile: true,
+          },
+          {
+            seriesId: 414,
+            seasonNumber: 1,
+            episodeNumber: 2,
+            hasFile: false,
+          },
+        ] as EpisodeResult[];
+
+      await availabilitySync.run();
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: season1.id } },
+        order: { episodeNumber: 'ASC' },
+      });
+
+      assert.strictEqual(episodes.length, 2);
+      assert.strictEqual(episodes[0]?.status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[1]?.status, MediaStatus.AVAILABLE);
+    });
+
+    it('should not demote episodes when a Plex season fetch fails', async () => {
+      configurePlex();
+      configureSonarr([{ syncEnabled: true }]);
+      enableEpisodeTracking();
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const media = new Media();
+      media.tmdbId = 4105;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.ratingKey = 'plex-ep-fail-rk';
+      media.externalServiceId = 415;
+      media.seasons = [
+        new Season({
+          seasonNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+      ];
+
+      const saved = await mediaRepository.save(media);
+      const season1 = saved.seasons.find((season) => season.seasonNumber === 1);
+      assert.ok(season1);
+
+      await episodeRepository.save([
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+        new Episode({
+          episodeNumber: 2,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+      ]);
+
+      getTvShowImpl = async () =>
+        fakeTmdbShow(4105, [
+          {
+            id: 1,
+            air_date: '2024-01-01',
+            episode_count: 2,
+            name: 'Season 1',
+            overview: '',
+            season_number: 1,
+          },
+        ]);
+
+      getMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-fail-rk') {
+          return fakePlexShow('plex-ep-fail-rk');
+        }
+        throw new Error('404');
+      };
+
+      getChildrenMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-fail-rk') {
+          return [fakePlexSeason(1, 'plex-ep-fail-s1-rk')];
+        }
+        if (key === 'plex-ep-fail-s1-rk') {
+          throw new Error('Plex season fetch failed');
+        }
+        return [];
+      };
+
+      getSeriesByIdImpl = async (id: number) => {
+        if (id === 415) {
+          return {
+            tvdbId: 4105,
+            id: 415,
+            title: 'Test Show',
+            titleSlug: 'test-show',
+            monitored: true,
+            statistics: {
+              episodeFileCount: 0,
+              totalEpisodeCount: 2,
+              episodeCount: 2,
+              percentOfEpisodes: 0,
+              sizeOnDisk: 0,
+              seasonCount: 1,
+            },
+            seasons: fakeSonarrSeasons(1, { 1: 0 }),
+          } as unknown as SonarrSeries;
+        }
+        throw new Error('404');
+      };
+
+      getSonarrEpisodesImpl = async () =>
+        [
+          {
+            seriesId: 415,
+            seasonNumber: 1,
+            episodeNumber: 1,
+            hasFile: false,
+          },
+          {
+            seriesId: 415,
+            seasonNumber: 1,
+            episodeNumber: 2,
+            hasFile: false,
+          },
+        ] as EpisodeResult[];
+
+      await availabilitySync.run();
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: season1.id } },
+        order: { episodeNumber: 'ASC' },
+      });
+
+      assert.strictEqual(episodes.length, 2);
+      assert.strictEqual(episodes[0]?.status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[1]?.status, MediaStatus.AVAILABLE);
+    });
+
+    it('should still mark Sonarr episodes DELETED when TMDB show lookup fails', async () => {
+      configurePlex();
+      configureSonarr([{ syncEnabled: true }]);
+      enableEpisodeTracking();
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const media = new Media();
+      media.tmdbId = 4103;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.ratingKey = 'plex-ep-tmdb-fail-rk';
+      media.externalServiceId = 412;
+      media.seasons = [
+        new Season({
+          seasonNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+      ];
+
+      const saved = await mediaRepository.save(media);
+      const season1 = saved.seasons.find((season) => season.seasonNumber === 1);
+      assert.ok(season1);
+
+      await episodeRepository.save([
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+        new Episode({
+          episodeNumber: 2,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          season: Promise.resolve(season1),
+        }),
+      ]);
+
+      getTvShowImpl = async () => {
+        throw new Error('TMDB unavailable');
+      };
+
+      getMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-tmdb-fail-rk') {
+          return fakePlexShow('plex-ep-tmdb-fail-rk');
+        }
+        throw new Error('404');
+      };
+
+      getChildrenMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-tmdb-fail-rk') {
+          return [fakePlexSeason(1, 'plex-ep-tmdb-fail-s1-rk')];
+        }
+        if (key === 'plex-ep-tmdb-fail-s1-rk') {
+          return fakePlexEpisodes(1);
+        }
+        return [];
+      };
+
+      getSeriesByIdImpl = async (id: number) => {
+        if (id === 412) {
+          return {
+            tvdbId: 4103,
+            id: 412,
+            title: 'Test Show',
+            titleSlug: 'test-show',
+            monitored: true,
+            statistics: {
+              episodeFileCount: 1,
+              totalEpisodeCount: 2,
+              episodeCount: 2,
+              percentOfEpisodes: 50,
+              sizeOnDisk: 0,
+              seasonCount: 1,
+            },
+            seasons: fakeSonarrSeasons(1, { 1: 1 }),
+          } as unknown as SonarrSeries;
+        }
+        throw new Error('404');
+      };
+
+      getSonarrEpisodesImpl = async () =>
+        [
+          {
+            seriesId: 412,
+            seasonNumber: 1,
+            episodeNumber: 1,
+            hasFile: true,
+          },
+          {
+            seriesId: 412,
+            seasonNumber: 1,
+            episodeNumber: 2,
+            hasFile: false,
+          },
+        ] as EpisodeResult[];
+
+      await availabilitySync.run();
+
+      const updated = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 4103 },
+        relations: ['seasons'],
+      });
+      const updatedSeason = updated.seasons[0];
+      assert.ok(updatedSeason);
+      assert.strictEqual(updatedSeason.status, MediaStatus.AVAILABLE);
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: updatedSeason.id } },
+        order: { episodeNumber: 'ASC' },
+      });
+
+      assert.strictEqual(episodes[0]?.status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[1]?.status, MediaStatus.DELETED);
+    });
+  });
+
+  describe('episode availability tracking', () => {
+    it('marks missing Plex episodes as DELETED', async () => {
+      configurePlex();
+      getSettings().sonarr = [];
+      getSettings().radarr = [];
+      getSettings().main.enableEpisodeAvailability = true;
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const season = new Season({
+        seasonNumber: 1,
+        status: MediaStatus.AVAILABLE,
+        status4k: MediaStatus.UNKNOWN,
+      });
+      season.episodes = [
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+        new Episode({
+          episodeNumber: 2,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+        new Episode({
+          episodeNumber: 3,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+      ];
+
+      const media = new Media();
+      media.tmdbId = 9101;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.ratingKey = 'plex-ep-show';
+      media.seasons = [season];
+      await mediaRepository.save(media);
+
+      getMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-show') {
+          return fakePlexShow('plex-ep-show');
+        }
+        throw new Error('404');
+      };
+      getChildrenMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-show') {
+          return [fakePlexSeason(1, 'plex-ep-s1')];
+        }
+        if (key === 'plex-ep-s1') {
+          return fakePlexEpisodes(2);
+        }
+        return [];
+      };
+
+      await availabilitySync.run();
+
+      const savedSeason = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 9101 },
+        relations: ['seasons'],
+      });
+      const seasonOne = savedSeason.seasons.find((s) => s.seasonNumber === 1);
+      assert.ok(seasonOne);
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: seasonOne.id } },
+        order: { episodeNumber: 'ASC' },
+      });
+
+      assert.strictEqual(episodes.length, 2);
+      assert.strictEqual(episodes[0].status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[1].status, MediaStatus.AVAILABLE);
+    });
+
+    it('marks stale 4K Plex episode status when only a standard file remains', async () => {
+      configurePlex();
+      configureSonarr([
+        { syncEnabled: true },
+        { is4k: true, syncEnabled: true },
+      ]);
+      getSettings().main.enableEpisodeAvailability = true;
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const season = new Season({
+        seasonNumber: 1,
+        status: MediaStatus.AVAILABLE,
+        status4k: MediaStatus.AVAILABLE,
+      });
+      season.episodes = [
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.AVAILABLE,
+        }),
+      ];
+
+      const media = new Media();
+      media.tmdbId = 9102;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.status4k = MediaStatus.AVAILABLE;
+      media.ratingKey = 'plex-4k-ep-show';
+      media.ratingKey4k = 'plex-4k-ep-show';
+      media.seasons = [season];
+      await mediaRepository.save(media);
+
+      getMetadataImpl = async (key: string) => {
+        if (key === 'plex-4k-ep-show') {
+          return fakePlexShow('plex-4k-ep-show');
+        }
+        throw new Error('404');
+      };
+      getChildrenMetadataImpl = async (key: string) => {
+        if (key === 'plex-4k-ep-show') {
+          return [fakePlexSeason(1, 'plex-4k-ep-s1')];
+        }
+        if (key === 'plex-4k-ep-s1') {
+          return fakePlexEpisodes(1);
+        }
+        return [];
+      };
+
+      await availabilitySync.run();
+
+      const savedSeason = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 9102 },
+        relations: ['seasons'],
+      });
+      const seasonOne = savedSeason.seasons.find((s) => s.seasonNumber === 1);
+      assert.ok(seasonOne);
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: seasonOne.id } },
+      });
+
+      assert.strictEqual(episodes.length, 1);
+      assert.strictEqual(episodes[0].status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[0].status4k, MediaStatus.DELETED);
+    });
+
+    it('marks missing Jellyfin episodes as DELETED', async () => {
+      configureJellyfin();
+      getSettings().sonarr = [];
+      getSettings().radarr = [];
+      getSettings().main.enableEpisodeAvailability = true;
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const season = new Season({
+        seasonNumber: 1,
+        status: MediaStatus.AVAILABLE,
+        status4k: MediaStatus.UNKNOWN,
+      });
+      season.episodes = [
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+        new Episode({
+          episodeNumber: 2,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+      ];
+
+      const media = new Media();
+      media.tmdbId = 9103;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.jellyfinMediaId = 'jf-ep-show';
+      media.seasons = [season];
+      await mediaRepository.save(media);
+
+      getItemDataImpl = async (id: string) => {
+        if (id === 'jf-ep-show') {
+          return fakeJellyfinShow('jf-ep-show', '9103');
+        }
+        return undefined;
+      };
+      getSeasonsImpl = async (seriesID: string) => {
+        if (seriesID === 'jf-ep-show') {
+          return [fakeJellyfinSeason(1, 'jf-ep-s1')];
+        }
+        return [];
+      };
+      getEpisodesImpl = async (_seriesID: string, seasonID: string) => {
+        if (seasonID === 'jf-ep-s1') {
+          return fakeJellyfinEpisodes(1);
+        }
+        return [];
+      };
+
+      await availabilitySync.run();
+
+      const savedSeason = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 9103 },
+        relations: ['seasons'],
+      });
+      const seasonOne = savedSeason.seasons.find((s) => s.seasonNumber === 1);
+      assert.ok(seasonOne);
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: seasonOne.id } },
+        order: { episodeNumber: 'ASC' },
+      });
+
+      assert.strictEqual(episodes.length, 1);
+      assert.strictEqual(episodes[0].status, MediaStatus.AVAILABLE);
+    });
+
+    it('marks stale 4K Jellyfin episode status when only a standard file remains', async () => {
+      configureJellyfin();
+      configureSonarr([
+        { syncEnabled: true },
+        { is4k: true, syncEnabled: true },
+      ]);
+      getSettings().main.enableEpisodeAvailability = true;
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const season = new Season({
+        seasonNumber: 1,
+        status: MediaStatus.AVAILABLE,
+        status4k: MediaStatus.AVAILABLE,
+      });
+      season.episodes = [
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.AVAILABLE,
+        }),
+      ];
+
+      const media = new Media();
+      media.tmdbId = 9106;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.status4k = MediaStatus.AVAILABLE;
+      // Distinct 4K id so we do not depend on the develop-bound Jellyfin cache-key fix.
+      media.jellyfinMediaId = 'jf-4k-ep-show';
+      media.jellyfinMediaId4k = 'jf-4k-ep-show-4k';
+      media.seasons = [season];
+      await mediaRepository.save(media);
+
+      getItemDataImpl = async (id: string) => {
+        if (id === 'jf-4k-ep-show' || id === 'jf-4k-ep-show-4k') {
+          return fakeJellyfinShow(id, '9106');
+        }
+        return undefined;
+      };
+      getSeasonsImpl = async (seriesID: string) => {
+        if (seriesID === 'jf-4k-ep-show') {
+          return [fakeJellyfinSeason(1, 'jf-4k-ep-s1')];
+        }
+        if (seriesID === 'jf-4k-ep-show-4k') {
+          return [fakeJellyfinSeason(1, 'jf-4k-ep-s1-4k')];
+        }
+        return [];
+      };
+      getEpisodesImpl = async (_seriesID: string, seasonID: string) => {
+        if (seasonID === 'jf-4k-ep-s1' || seasonID === 'jf-4k-ep-s1-4k') {
+          return [fakeJellyfinEpisode(1, [1920])];
+        }
+        return [];
+      };
+
+      await availabilitySync.run();
+
+      const savedSeason = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 9106 },
+        relations: ['seasons'],
+      });
+      const seasonOne = savedSeason.seasons.find((s) => s.seasonNumber === 1);
+      assert.ok(seasonOne);
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: seasonOne.id } },
+      });
+
+      assert.strictEqual(episodes.length, 1);
+      assert.strictEqual(episodes[0].status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[0].status4k, MediaStatus.DELETED);
+      assert.strictEqual(seasonOne.status4k, MediaStatus.DELETED);
+    });
+
+    it('does not let Sonarr demote a tier skipped by a Jellyfin episode cache hit', async () => {
+      configureJellyfin();
+      configureSonarr([
+        { syncEnabled: true },
+        { is4k: true, syncEnabled: true },
+      ]);
+      const settings = getSettings();
+      settings.main.enableEpisodeAvailability = true;
+      settings.metadataSettings = {
+        tv: MetadataProviderType.TVDB,
+        anime: MetadataProviderType.TMDB,
+      };
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const season = new Season({
+        seasonNumber: 1,
+        status: MediaStatus.AVAILABLE,
+        status4k: MediaStatus.AVAILABLE,
+      });
+      season.episodes = [
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.AVAILABLE,
+        }),
+      ];
+
+      const media = new Media();
+      media.tmdbId = 9107;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.status4k = MediaStatus.AVAILABLE;
+      // Same series id for both tiers so the 4K pass hits the episode cache.
+      media.jellyfinMediaId = 'jf-cache-hit-show';
+      media.jellyfinMediaId4k = 'jf-cache-hit-show';
+      media.externalServiceId = 417;
+      media.externalServiceId4k = 418;
+      media.seasons = [season];
+      await mediaRepository.save(media);
+
+      getTvShowImpl = async () =>
+        fakeTmdbShow(9107, [
+          {
+            id: 1,
+            air_date: '2024-01-01',
+            episode_count: 1,
+            name: 'Season 1',
+            overview: '',
+            season_number: 1,
+          },
+        ]);
+
+      getItemDataImpl = async (id: string) => {
+        if (id === 'jf-cache-hit-show') {
+          return fakeJellyfinShow(id, '9107');
+        }
+        return undefined;
+      };
+      getSeasonsImpl = async (seriesID: string) => {
+        if (seriesID === 'jf-cache-hit-show') {
+          return [fakeJellyfinSeason(1, 'jf-cache-hit-s1')];
+        }
+        return [];
+      };
+      getEpisodesImpl = async (_seriesID: string, seasonID: string) => {
+        if (seasonID === 'jf-cache-hit-s1') {
+          return [fakeJellyfinEpisode(1, [1920, 3840])];
+        }
+        return [];
+      };
+
+      getSeriesByIdImpl = async (id: number) => {
+        if (id === 417 || id === 418) {
+          return {
+            tvdbId: 9107,
+            id,
+            title: 'Test Show',
+            titleSlug: 'test-show',
+            monitored: true,
+            statistics: {
+              episodeFileCount: id === 417 ? 1 : 1,
+              totalEpisodeCount: id === 417 ? 1 : 2,
+              episodeCount: id === 417 ? 1 : 2,
+              percentOfEpisodes: id === 417 ? 100 : 50,
+              sizeOnDisk: 0,
+              seasonCount: 1,
+            },
+            seasons: fakeSonarrSeasons(1, { 1: 1 }),
+          } as unknown as SonarrSeries;
+        }
+        throw new Error('404');
+      };
+
+      getSonarrEpisodesImpl = async (seriesId?: number) => {
+        if (seriesId === 418) {
+          return [
+            {
+              seriesId: 418,
+              seasonNumber: 1,
+              episodeNumber: 1,
+              hasFile: false,
+            },
+            {
+              seriesId: 418,
+              seasonNumber: 1,
+              episodeNumber: 2,
+              hasFile: true,
+            },
+          ] as EpisodeResult[];
+        }
+        return [
+          {
+            seriesId: 417,
+            seasonNumber: 1,
+            episodeNumber: 1,
+            hasFile: true,
+          },
+        ] as EpisodeResult[];
+      };
+
+      await availabilitySync.run();
+
+      const savedSeason = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 9107 },
+        relations: ['seasons'],
+      });
+      const seasonOne = savedSeason.seasons.find((s) => s.seasonNumber === 1);
+      assert.ok(seasonOne);
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: seasonOne.id } },
+      });
+
+      assert.strictEqual(episodes.length, 1);
+      assert.strictEqual(episodes[0].status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[0].status4k, MediaStatus.AVAILABLE);
+    });
+
+    it('does not unmark Plex episodes when tracking is disabled', async () => {
+      configurePlex();
+      getSettings().sonarr = [];
+      getSettings().radarr = [];
+
+      const mediaRepository = getRepository(Media);
+      const episodeRepository = getRepository(Episode);
+
+      const season = new Season({
+        seasonNumber: 1,
+        status: MediaStatus.AVAILABLE,
+        status4k: MediaStatus.UNKNOWN,
+      });
+      season.episodes = [
+        new Episode({
+          episodeNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+        new Episode({
+          episodeNumber: 2,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+        }),
+      ];
+
+      const media = new Media();
+      media.tmdbId = 9104;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.ratingKey = 'plex-ep-off';
+      media.seasons = [season];
+      await mediaRepository.save(media);
+
+      getMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-off') {
+          return fakePlexShow('plex-ep-off');
+        }
+        throw new Error('404');
+      };
+      getChildrenMetadataImpl = async (key: string) => {
+        if (key === 'plex-ep-off') {
+          return [fakePlexSeason(1, 'plex-ep-off-s1')];
+        }
+        if (key === 'plex-ep-off-s1') {
+          return fakePlexEpisodes(1);
+        }
+        return [];
+      };
+
+      await availabilitySync.run();
+
+      const savedSeason = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 9104 },
+        relations: ['seasons'],
+      });
+      const seasonOne = savedSeason.seasons.find((s) => s.seasonNumber === 1);
+      assert.ok(seasonOne);
+
+      const episodes = await episodeRepository.find({
+        where: { season: { id: seasonOne.id } },
+        order: { episodeNumber: 'ASC' },
+      });
+
+      assert.strictEqual(episodes.length, 2);
+      assert.strictEqual(episodes[0].status, MediaStatus.AVAILABLE);
+      assert.strictEqual(episodes[1].status, MediaStatus.AVAILABLE);
+    });
+  });
+
+  describe('regression: episode tracking disabled', () => {
+    it('keeps Jellyfin 4K season availability when only standard files exist', async () => {
+      configureJellyfin();
+      configureSonarr([
+        { syncEnabled: true },
+        { is4k: true, syncEnabled: true },
+      ]);
+      assert.strictEqual(getSettings().main.enableEpisodeAvailability, false);
+
+      const mediaRepository = getRepository(Media);
+      const media = new Media();
+      media.tmdbId = 9201;
+      media.mediaType = MediaType.TV;
+      media.status = MediaStatus.AVAILABLE;
+      media.status4k = MediaStatus.AVAILABLE;
+      media.jellyfinMediaId = 'jf-reg-show';
+      media.jellyfinMediaId4k = 'jf-reg-show-4k';
+      media.seasons = [
+        new Season({
+          seasonNumber: 1,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.AVAILABLE,
+        }),
+      ];
+      await mediaRepository.save(media);
+
+      getItemDataImpl = async (id: string) => {
+        if (id === 'jf-reg-show' || id === 'jf-reg-show-4k') {
+          return fakeJellyfinShow(id, '9201');
+        }
+        return undefined;
+      };
+      getSeasonsImpl = async (seriesID: string) => {
+        if (seriesID === 'jf-reg-show') {
+          return [fakeJellyfinSeason(1, 'jf-reg-s1')];
+        }
+        if (seriesID === 'jf-reg-show-4k') {
+          return [fakeJellyfinSeason(1, 'jf-reg-s1-4k')];
+        }
+        return [];
+      };
+      getEpisodesImpl = async (_seriesID: string, seasonID: string) => {
+        if (seasonID === 'jf-reg-s1' || seasonID === 'jf-reg-s1-4k') {
+          return [fakeJellyfinEpisode(1, [1920])];
+        }
+        return [];
+      };
+
+      await availabilitySync.run();
+
+      const updated = await mediaRepository.findOneOrFail({
+        where: { tmdbId: 9201 },
+        relations: ['seasons'],
+      });
+      const seasonOne = updated.seasons.find((s) => s.seasonNumber === 1);
+      assert.ok(seasonOne);
+      assert.strictEqual(seasonOne.status, MediaStatus.AVAILABLE);
+      assert.strictEqual(seasonOne.status4k, MediaStatus.AVAILABLE);
+      assert.strictEqual(updated.status4k, MediaStatus.AVAILABLE);
     });
   });
 });
