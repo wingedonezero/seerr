@@ -7,11 +7,13 @@ import Media from '@server/entity/Media';
 import MediaFlag from '@server/entity/MediaFlag';
 import MediaMetadata from '@server/entity/MediaMetadata';
 import { MediaRequest } from '@server/entity/MediaRequest';
+import MediaSource from '@server/entity/MediaSource';
 import MetadataEpisode from '@server/entity/MetadataEpisode';
 import OverrideRule from '@server/entity/OverrideRule';
 import Season from '@server/entity/Season';
 import SeasonRequest from '@server/entity/SeasonRequest';
 import { Session } from '@server/entity/Session';
+import SourceLog from '@server/entity/SourceLog';
 import { User } from '@server/entity/User';
 import { UserPushSubscription } from '@server/entity/UserPushSubscription';
 import { UserSettings } from '@server/entity/UserSettings';
@@ -38,11 +40,13 @@ const entities = [
   MediaFlag,
   MediaMetadata,
   MediaRequest,
+  MediaSource,
   MetadataEpisode,
   OverrideRule,
   Season,
   SeasonRequest,
   Session,
+  SourceLog,
   User,
   UserPushSubscription,
   UserSettings,
