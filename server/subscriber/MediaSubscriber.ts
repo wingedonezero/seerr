@@ -4,6 +4,7 @@ import {
   MediaType,
 } from '@server/constants/media';
 import Media from '@server/entity/Media';
+import MediaFlag from '@server/entity/MediaFlag';
 import { MediaRequest } from '@server/entity/MediaRequest';
 import Season from '@server/entity/Season';
 import SeasonRequest from '@server/entity/SeasonRequest';
@@ -207,6 +208,32 @@ export class MediaSubscriber implements EntitySubscriberInterface<Media> {
   public async afterUpdate(event: UpdateEvent<Media>): Promise<void> {
     if (!event.entity || !event.databaseEntity) {
       return;
+    }
+
+    // 'downloading' is a user mark meaning "actively grabbing this" — once
+    // the title actually reaches the library it has served its purpose.
+    // (dash rule: auto-clear on arrival; 'tobuy' is never auto-cleared.)
+    if (
+      event.entity.status === MediaStatus.AVAILABLE &&
+      event.databaseEntity.status !== MediaStatus.AVAILABLE
+    ) {
+      try {
+        // nested, like the other writes in this subscriber, so a failure
+        // here cannot break the transaction that is saving the media row
+        await withNestedTransaction(event.manager, async (manager) => {
+          await manager.getRepository(MediaFlag).delete({
+            tmdbId: event.entity?.tmdbId,
+            mediaType: event.entity?.mediaType,
+            flag: 'downloading',
+          });
+        });
+      } catch (e) {
+        logger.warn('Failed to auto-clear downloading flag', {
+          label: 'Media',
+          mediaId: event.entity.id,
+          errorMessage: e instanceof Error ? e.message : String(e),
+        });
+      }
     }
 
     const validStatuses = [

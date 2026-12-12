@@ -4,6 +4,7 @@ import { before, describe, it } from 'node:test';
 import { MediaStatus, MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
+import MediaFlag from '@server/entity/MediaFlag';
 import MediaMetadata from '@server/entity/MediaMetadata';
 import { getSettings } from '@server/lib/settings';
 import { checkUser, isAuthenticated } from '@server/middleware/auth';
@@ -140,5 +141,63 @@ describe('POST /grid/ack-new-seasons', () => {
     });
     assert.strictEqual(row.newSeasons, '[]');
     assert.strictEqual(row.newSeasonsDetectedAt, null);
+  });
+});
+
+describe('POST /grid/flag', () => {
+  it('toggles a flag and reports it on the grid', async () => {
+    await getRepository(Media).save(
+      new Media({
+        mediaType: MediaType.MOVIE,
+        tmdbId: 4250,
+        status: MediaStatus.PROCESSING,
+        status4k: MediaStatus.UNKNOWN,
+      })
+    );
+    const admin = await loginAs('admin@seerr.dev', 'test1234');
+
+    const on = await admin.post('/grid/flag/movie/4250/tobuy');
+    assert.deepStrictEqual(on.body, { flag: 'tobuy', set: true });
+
+    const grid = await admin.get('/grid');
+    const item = grid.body.items.find(
+      (i: { tmdbId: number }) => i.tmdbId === 4250
+    );
+    assert.deepStrictEqual(item.flags, ['tobuy']);
+
+    const off = await admin.post('/grid/flag/movie/4250/tobuy');
+    assert.deepStrictEqual(off.body, { flag: 'tobuy', set: false });
+  });
+
+  it('rejects unknown flags', async () => {
+    const admin = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await admin.post('/grid/flag/movie/4250/other');
+    assert.strictEqual(res.status, 400);
+  });
+
+  it('clears downloading, but not tobuy, when the title becomes available', async () => {
+    const mediaRepository = getRepository(Media);
+    const flagRepository = getRepository(MediaFlag);
+    const media = await mediaRepository.save(
+      new Media({
+        mediaType: MediaType.MOVIE,
+        tmdbId: 4251,
+        status: MediaStatus.PROCESSING,
+        status4k: MediaStatus.UNKNOWN,
+      })
+    );
+    await flagRepository.save([
+      new MediaFlag({ tmdbId: 4251, mediaType: 'movie', flag: 'downloading' }),
+      new MediaFlag({ tmdbId: 4251, mediaType: 'movie', flag: 'tobuy' }),
+    ]);
+
+    media.status = MediaStatus.AVAILABLE;
+    await mediaRepository.save(media);
+
+    const left = await flagRepository.find({ where: { tmdbId: 4251 } });
+    assert.deepStrictEqual(
+      left.map((f) => f.flag),
+      ['tobuy']
+    );
   });
 });

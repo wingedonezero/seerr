@@ -4,6 +4,7 @@ import Episode from '@server/entity/Episode';
 import Issue from '@server/entity/Issue';
 import IssueComment from '@server/entity/IssueComment';
 import Media from '@server/entity/Media';
+import MediaFlag from '@server/entity/MediaFlag';
 import MediaMetadata from '@server/entity/MediaMetadata';
 import { MediaRequest } from '@server/entity/MediaRequest';
 import MetadataEpisode from '@server/entity/MetadataEpisode';
@@ -34,6 +35,7 @@ const entities = [
   Issue,
   IssueComment,
   Media,
+  MediaFlag,
   MediaMetadata,
   MediaRequest,
   MetadataEpisode,
