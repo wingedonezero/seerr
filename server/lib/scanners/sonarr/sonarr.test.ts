@@ -9,6 +9,7 @@ import type {
   TmdbTvDetails,
   TmdbTvSeasonResult,
 } from '@server/api/themoviedb/interfaces';
+import Tvdb from '@server/api/tvdb';
 import {
   MediaRequestStatus,
   MediaStatus,
@@ -156,6 +157,19 @@ for (const method of ['getTvShow', 'getTvShowForScan'] as const) {
 }
 
 mock.method(MediaRequest, 'sendNotification', async () => undefined);
+
+// the TVDB client logs in over the network when first created, so tests that
+// select TVDB as the metadata provider get a stand-in that serves the same
+// show data as the TMDB stub
+mock.method(
+  Tvdb,
+  'getInstance',
+  async () =>
+    ({
+      getTvShow: async (args: { tvId: number; language?: string }) =>
+        getTvShowImpl(args),
+    }) as unknown as Tvdb
+);
 
 setupTestDb();
 

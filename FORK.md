@@ -39,3 +39,5 @@ support), and upstream is only merged selectively.
 | 2026-12-12 | Rebased the fork onto v3.5.2; removed upstream's 19 workflows and their lock file | `.github/workflows/` | Personal fork: no releases, docs, helm, cypress infra |
 | 2026-12-12 | Added this manifest and the re-apply review | `FORK.md`, `docs/_fork/` | Track what we changed and why |
 | 2026-12-12 | Ignore the runtime cache dir created by local test runs | `.gitignore` | Keeps test output out of git |
+| 2026-12-12 | Merged upstream's unreleased per-episode availability branch (`feat-episode-availability-media-scanners` at `b90f2009`); 3 conflicts resolved keeping both sides | scanners, `Episode` entity, `AddEpisodeTable` migrations, TV details UI | Replaces the older copy of the same branch the fork carried; expect to re-sync when upstream merges it |
+| 2026-12-12 | Stubbed the TVDB client in the Sonarr scanner test | `server/lib/scanners/sonarr/sonarr.test.ts` | Upstream's branch test logged in to TVDB over the network, which v3.5.2's test guard rejects |
